@@ -2,7 +2,7 @@
 
 ## 直接运行
 
-双击 `dist\DNFWindowScale-v7.exe`，无需安装 Python 或额外下载依赖。使用 Windows 自带的 .NET Framework 4.x（Windows 10/11 通常已包含）。也可以双击 `start.bat`。
+双击 `dist\DNFWindowScale-v8.exe`，无需安装 Python 或额外下载依赖。使用 Windows 自带的 .NET Framework 4.x（Windows 10/11 通常已包含）。也可以双击 `start.bat`。
 
 1. 把 DNF 切换为窗口模式。
 2. 启动工具，刷新并选择 DNF 游戏窗口。
@@ -43,7 +43,7 @@
 
 - `WindowScale.cs` 和 `TypingOverlay.cs`：可执行程序的 C# 源码，运行 `build.bat` 可重新编译。
 - `window_scale.py`：保留的 Python 版本，尺寸默认值及恢复目标已同步。
-- `dist\DNFWindowScale-v7.exe`：独立单文件程序，可以单独复制到其他 Windows 电脑运行。
+- `dist\DNFWindowScale-v8.exe`：独立单文件程序，可以单独复制到其他 Windows 电脑运行。
 
 
 

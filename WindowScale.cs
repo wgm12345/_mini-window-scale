@@ -47,6 +47,7 @@ class WindowItem {
     public override string ToString() { return Title + " [0x" + Handle.ToInt64().ToString("X") + "]"; }
 }
 class OpacityState { internal bool Layered; internal uint Color, Flags; internal byte Alpha; }
+struct WindowGeometry { internal Native.Placement Placement; internal Rectangle Bounds; }
 public sealed class DisguiseSettings {
     public int Width = 320, Height = 200, Opacity = 20;
     public bool KeepSize, ShowPreview, ShowTyping;
@@ -132,7 +133,7 @@ class MainForm : Form {
     IntPtr verifyWindow; int verifyWidth, verifyHeight;
     string verifyExtra = "";
     Dictionary<IntPtr, OpacityState> originals = new Dictionary<IntPtr, OpacityState>();
-    Dictionary<IntPtr, Native.Placement> originalPlacements = new Dictionary<IntPtr, Native.Placement>();
+    Dictionary<IntPtr, WindowGeometry> originalGeometries = new Dictionary<IntPtr, WindowGeometry>();
     readonly string settingsPath;
     bool keyboardAvailable, f12Down;
     IntPtr emergencyWindow;
@@ -415,12 +416,12 @@ class MainForm : Form {
             x=bounds.X; y=bounds.Y; w=bounds.Width; h=bounds.Height;
             flags &= ~0x2u;
         }
-        bool firstResize = !originalPlacements.ContainsKey(hwnd);
-        Native.Placement original = new Native.Placement();
-        if (firstResize) original = ReadPlacement(hwnd);
+        bool firstResize = !originalGeometries.ContainsKey(hwnd);
+        WindowGeometry original = new WindowGeometry();
+        if (firstResize) original = new WindowGeometry { Placement = ReadPlacement(hwnd), Bounds = ReadBounds(hwnd) };
         if(!Native.SetWindowPos(hwnd,IntPtr.Zero,x,y,w,h,flags))
             throw new Exception("Windows 拒绝调整窗口，错误 "+Marshal.GetLastWin32Error()+"。请检查工具与游戏权限是否一致。");
-        if (firstResize) originalPlacements.Add(hwnd,original);
+        if (firstResize) originalGeometries.Add(hwnd,original);
         verifyExtra=restoreTopRight ? " 已请求移至当前屏幕工作区右上角。" : bottomRight ? " 已请求移至当前屏幕工作区右下角。" : "";
         verifyWindow=hwnd; verifyWidth=w; verifyHeight=h; verify.Stop(); verify.Start();
         status.Text="已请求调整为 "+w+" × "+h+"，正在检查。";
@@ -430,6 +431,41 @@ class MainForm : Form {
         if (!Native.GetWindowPlacement(hwnd,ref placement))
             throw new Exception("无法读取窗口布局，Windows 错误 " + Marshal.GetLastWin32Error() + "。");
         return placement;
+    }
+    static Rectangle ReadBounds(IntPtr hwnd) {
+        Native.Rect rect;
+        if (!Native.GetWindowRect(hwnd,out rect)) throw new Exception("无法读取窗口大小和位置。");
+        return Rectangle.FromLTRB(rect.Left,rect.Top,rect.Right,rect.Bottom);
+    }
+    static void WritePlacement(IntPtr hwnd,Native.Placement placement) {
+        if (!Native.SetWindowPlacement(hwnd,ref placement))
+            throw new Exception("无法恢复窗口布局，Windows 错误 " + Marshal.GetLastWin32Error() + "。");
+    }
+    static void RestoreGeometry(IntPtr hwnd,WindowGeometry geometry) {
+        Native.Placement original = geometry.Placement;
+        Native.Placement restore = original;
+        bool leavingMinimizedOrMaximized = original.ShowCommand == 1 && ReadPlacement(hwnd).ShowCommand != 1;
+        if (original.ShowCommand == 1) restore.ShowCommand = leavingMinimizedOrMaximized ? 9 : 4;
+        WritePlacement(hwnd,restore);
+        Native.Placement current = ReadPlacement(hwnd);
+        if (leavingMinimizedOrMaximized && current.ShowCommand == 1 && !current.NormalPosition.Equals(original.NormalPosition)) {
+            // Some windows apply their last normal bounds when leaving the minimized or maximized state.
+            restore.ShowCommand = 4;
+            WritePlacement(hwnd,restore);
+            current = ReadPlacement(hwnd);
+        }
+        // Maximized or arranged windows can have different visible bounds from their normal placement.
+        Rectangle bounds = geometry.Bounds;
+        if (current.ShowCommand == original.ShowCommand && ReadBounds(hwnd) != bounds &&
+            Array.Exists(Screen.AllScreens,screen => screen.Bounds.IntersectsWith(bounds))) {
+            const uint NoZOrder = 0x4, NoActivate = 0x10, NoOwnerZOrder = 0x200;
+            if (!Native.SetWindowPos(hwnd,IntPtr.Zero,bounds.X,bounds.Y,bounds.Width,bounds.Height,NoZOrder|NoActivate|NoOwnerZOrder))
+                throw new Exception("无法恢复窗口大小和位置，Windows 错误 " + Marshal.GetLastWin32Error() + "。");
+            current = ReadPlacement(hwnd);
+        }
+        if (current.ShowCommand != original.ShowCommand || ReadBounds(hwnd) != bounds ||
+            (original.ShowCommand != 1 && !current.NormalPosition.Equals(original.NormalPosition)))
+            throw new Exception("窗口未接受原始布局。");
     }
     void ResizeGame() { RequestSize(Selected(),(int)width.Value,(int)height.Value); }
     void StartManualKeeping() {
@@ -511,20 +547,10 @@ class MainForm : Form {
             try { ResetOpacity(hwnd,false); }
             catch (Exception error) { errors.Add(error.Message); }
         }
-        foreach (IntPtr hwnd in new List<IntPtr>(originalPlacements.Keys)) {
+        foreach (IntPtr hwnd in new List<IntPtr>(originalGeometries.Keys)) {
             try {
-                if (Native.IsWindow(hwnd)) {
-                    Native.Placement original = originalPlacements[hwnd];
-                    Native.Placement restore = original;
-                    // SW_SHOWNOACTIVATE restores a normal window without moving keyboard focus.
-                    if (restore.ShowCommand == 1) restore.ShowCommand = 4;
-                    if (!Native.SetWindowPlacement(hwnd,ref restore))
-                        throw new Exception("无法恢复窗口布局，Windows 错误 " + Marshal.GetLastWin32Error() + "。");
-                    Native.Placement current = ReadPlacement(hwnd);
-                    if (current.ShowCommand != original.ShowCommand || !current.NormalPosition.Equals(original.NormalPosition))
-                        throw new Exception("窗口未接受原始布局。");
-                }
-                originalPlacements.Remove(hwnd);
+                if (Native.IsWindow(hwnd)) RestoreGeometry(hwnd,originalGeometries[hwnd]);
+                originalGeometries.Remove(hwnd);
             } catch (Exception error) { errors.Add(error.Message); }
         }
         status.Text = errors.Count == 0 ? "已复原所有调整过的窗口，并关闭持续调整、缩略预览和模拟打字框。"
@@ -737,8 +763,7 @@ class MainForm : Form {
     }
     static void ClickButton(MainForm form,string label) { FindButton(form,label).PerformClick(); }
     static void VerifyWindowBounds(IntPtr hwnd,Rectangle expected) {
-        Native.Rect rect;
-        if (!Native.GetWindowRect(hwnd,out rect) || Rectangle.FromLTRB(rect.Left,rect.Top,rect.Right,rect.Bottom) != expected)
+        if (ReadBounds(hwnd) != expected)
             throw new Exception("Window bounds differ from expected " + expected);
     }
     static void VerifyGlobalRestore(MainForm form,WindowItem first,Rectangle firstBounds) {
@@ -757,14 +782,26 @@ class MainForm : Form {
             Preview opened = form.preview;
             ClickButton(form,"一键复原");
             Application.DoEvents();
+            if (form.originalGeometries.Count != 0) throw new Exception(form.status.Text);
             VerifyWindowBounds(first.Handle,firstBounds);
             VerifyWindowBounds(second.Handle,secondBounds);
             uint color, flags; byte alpha;
             if (!Native.GetLayeredWindowAttributes(second.Handle,out color,out alpha,out flags) || alpha != 204 ||
-                form.emergencyWindow != IntPtr.Zero || form.originalPlacements.Count != 0 || form.originals.Count != 0)
+                form.emergencyWindow != IntPtr.Zero || form.originals.Count != 0)
                 throw new Exception("Global restore did not clear tracked windows and emergency opacity");
             if (opened == null || !opened.IsDisposed || form.preview != null || form.previewEnabled.Checked || form.timer.Enabled)
                 throw new Exception("Global restore did not stop the preview and size timer");
+
+            second.WindowState = FormWindowState.Maximized;
+            Application.DoEvents();
+            secondBounds = second.Bounds;
+            form.windows.SelectedItem = item;
+            ClickButton(form,"一键应用");
+            ClickButton(form,"一键复原");
+            Application.DoEvents();
+            if (form.originalGeometries.Count != 0) throw new Exception(form.status.Text);
+            VerifyWindowBounds(second.Handle,secondBounds);
+            form.windows.SelectedItem = first;
         }
     }
     [STAThread] static void Main(string[] args) {
@@ -784,102 +821,102 @@ class MainForm : Form {
         Application.Run(new MainForm());
     }
     static void VerifyWindowTool(string testSettings) {
-            using(MainForm form=new MainForm(testSettings)) {
-                form.Show(); Application.DoEvents();
-                Button apply = FindButton(form,"一键应用"), restore = FindButton(form,"一键复原"), save = FindButton(form,"保存默认配置");
-                if (apply.Top != restore.Top || restore.Top != save.Top || apply.Right >= restore.Left || restore.Right >= save.Left ||
-                    form.typingSpeed.Parent.Bottom >= apply.Top || save.Bottom >= form.status.Top)
-                    throw new Exception("Global button row is out of order or outside its place below the settings");
-                if(form.width.Value!=320 || form.height.Value!=200 || form.opacity.Value!=20 || form.percent.Text!="20%") throw new Exception("Invalid defaults");
-                if(form.typingEnabled.Checked || form.typingOverlay!=null || form.typingTimer.Enabled)
-                    throw new Exception("Typing overlay should start disabled");
-                using(Form target=new Form()) {
-                    target.Text="窗口工具验证窗口"; target.Show(); Application.DoEvents();
-                    Rectangle originalBounds = target.Bounds;
-                    WindowItem item=new WindowItem { Handle=target.Handle, Title=target.Text };
-                    form.windows.Items.Add(item); form.windows.SelectedItem=item;
-                    form.RequestSize(target.Handle,320,200); Application.DoEvents();
-                    Native.Rect rect; Native.GetWindowRect(target.Handle,out rect);
-                    if(rect.Right-rect.Left!=320 || rect.Bottom-rect.Top!=200) throw new Exception("Resize failed");
-                    Rectangle area=Screen.FromHandle(target.Handle).WorkingArea;
-                    target.Location=new Point(area.Right-100,area.Bottom-100); Application.DoEvents();
-                    Rectangle expected=CalculateRestoreBounds(Screen.FromHandle(target.Handle).WorkingArea);
-                    form.RestoreSize(); Application.DoEvents(); Native.GetWindowRect(target.Handle,out rect);
-                    if(rect.Right-rect.Left!=expected.Width || rect.Bottom-rect.Top!=expected.Height || rect.Left!=expected.Left || rect.Top!=expected.Top)
-                        throw new Exception("Top right restore failed");
-                    if(CalculateRestoreBounds(new Rectangle(-1920,-100,1920,1040))!=new Rectangle(-1080,-100,1080,675))
-                        throw new Exception("Negative monitor coordinates failed");
-                    if(CalculateRestoreBounds(new Rectangle(0,0,800,600))!=new Rectangle(0,0,800,600))
-                        throw new Exception("Small work area failed");
-                    expected=CalculateBottomRightBounds(Screen.FromHandle(target.Handle).WorkingArea,320,200);
-                    if(CalculateBottomRightBounds(new Rectangle(-1920,-100,1920,1040),320,200)!=new Rectangle(-320,740,320,200))
-                        throw new Exception("Negative bottom right coordinates failed");
-                    if(CalculateBottomRightBounds(new Rectangle(0,0,800,600),1080,675)!=new Rectangle(0,0,800,600))
-                        throw new Exception("Bottom right small work area failed");
-                    form.ShowSettings(new DisguiseSettings { KeepSize = true, ShowPreview = true, ShowTyping = true,
-                        TypingWidth = 480, TypingOffset = 25, TypingSpeed = 120 });
-                    ClickButton(form,"保存默认配置");
-                    form.typingSpeed.Value = 150;
-                    ClickButton(form,"保存默认配置");
-                    using (MainForm restarted = new MainForm(testSettings)) {
-                        if (!restarted.keep.Checked || !restarted.previewEnabled.Checked || !restarted.typingEnabled.Checked ||
-                            restarted.typingSpeed.Value != 150 || restarted.typingWidth.Value != 480 || restarted.typingOffset.Value != 25 ||
-                            restarted.timer.Enabled || restarted.preview != null || restarted.typingOverlay != null)
-                            throw new Exception("Saved settings did not load passively");
-                    }
-                    ClickButton(form,"一键应用");
-                    Application.DoEvents(); Native.GetWindowRect(target.Handle,out rect);
-                    if(rect.Right-rect.Left!=320 || rect.Bottom-rect.Top!=200 || rect.Left!=expected.Left || rect.Top!=expected.Top)
-                        throw new Exception("Apply all bottom right resize failed");
-                    uint combinedColor, combinedFlags; byte combinedAlpha;
-                    if(!Native.GetLayeredWindowAttributes(target.Handle,out combinedColor,out combinedAlpha,out combinedFlags) || combinedAlpha!=51)
-                        throw new Exception("Apply all opacity failed");
-                    form.VerifySize();
-                    if(!form.status.Text.Contains("20%") || !form.status.Text.Contains("右下角")) throw new Exception("Apply all status failed");
-                    TypingOverlay overlay=form.typingOverlay;
-                    if(overlay==null || overlay.Owner!=null || overlay.ShowInTaskbar ||
-                        form.typingTarget!=target.Handle || !form.typingTimer.Enabled || !form.timer.Enabled ||
-                        form.preview==null || form.preview.Source!=target.Handle)
-                        throw new Exception("Independent typing overlay setup failed");
-                    if(overlay.Displayed) {
-                        form.typingOffset.Value=25;
-                        form.typingWidth.Value=480;
-                        Rectangle overlayBounds=TypingOverlay.CalculateBounds(area,480,TypingOverlay.DefaultHeight,25,18);
-                        if(overlay.Bounds!=overlayBounds)
-                            throw new Exception("Overlay layout expected " + overlayBounds + " but got " + overlay.Bounds);
-                        if(Native.GetForegroundWindow()==overlay.Handle)
-                            throw new Exception("Locked typing overlay took foreground focus");
-                        int style=Native.GetStyle(overlay.Handle,-20);
-                        if((style & 0x08080028)!=0x08080028)
-                            throw new Exception("Overlay must be topmost, layered, click-through and non-activating");
-                        IntPtr overlayHandle=overlay.Handle;
-                        form.typingEditing.Checked=true;
-                        if(overlay.Handle!=overlayHandle || (Native.GetStyle(overlayHandle,-20)&0x08080020)!=0x00080000)
-                            throw new Exception("Overlay must become interactive without recreating its window");
-                        form.typingEditing.Checked=false;
-                        if(overlay.Handle!=overlayHandle || (Native.GetStyle(overlayHandle,-20)&0x08080020)!=0x08080020)
-                            throw new Exception("Overlay must restore click-through without recreating its window");
-                    }
-                    VerifyGlobalRestore(form,item,originalBounds);
-                    if((Native.GetStyle(target.Handle,-20)&0x80000)!=0 || form.keep.Checked)
-                        throw new Exception("Restore all opacity or timer failed");
-                    if(form.typingEnabled.Checked || form.typingOverlay!=null || form.typingTimer.Enabled || !overlay.IsDisposed)
-                        throw new Exception("Restore all typing overlay cleanup failed");
-                    if (form.typingSpeed.Value != TypingDraft.DefaultSpeed || DisguiseSettings.Load(testSettings).TypingSpeed != 150)
-                        throw new Exception("Global restore changed saved defaults or kept the current speed");
-                    form.opacity.Value=60; form.ApplyOpacity();
-                    uint color, flags; byte alpha;
-                    if(!Native.GetLayeredWindowAttributes(target.Handle,out color,out alpha,out flags) || alpha!=153)
-                        throw new Exception("Opacity failed");
-                    form.RestoreOpacity();
-                    if((Native.GetStyle(target.Handle,-20)&0x80000)!=0) throw new Exception("Opacity restore failed");
-                    form.OpenPreview(); Application.DoEvents();
-                    form.preview.Close();
-                    form.opacity.Value=70; form.ApplyOpacity();
-                    form.Close();
-                    if((Native.GetStyle(target.Handle,-20)&0x80000)!=0) throw new Exception("Exit cleanup failed");
+        using(MainForm form=new MainForm(testSettings)) {
+            form.Show(); Application.DoEvents();
+            Button apply = FindButton(form,"一键应用"), restore = FindButton(form,"一键复原"), save = FindButton(form,"保存默认配置");
+            if (apply.Top != restore.Top || restore.Top != save.Top || apply.Right >= restore.Left || restore.Right >= save.Left ||
+                form.typingSpeed.Parent.Bottom >= apply.Top || save.Bottom >= form.status.Top)
+                throw new Exception("Global button row is out of order or outside its place below the settings");
+            if(form.width.Value!=320 || form.height.Value!=200 || form.opacity.Value!=20 || form.percent.Text!="20%") throw new Exception("Invalid defaults");
+            if(form.typingEnabled.Checked || form.typingOverlay!=null || form.typingTimer.Enabled)
+                throw new Exception("Typing overlay should start disabled");
+            using(Form target=new Form()) {
+                target.Text="窗口工具验证窗口"; target.Show(); Application.DoEvents();
+                Rectangle originalBounds = target.Bounds;
+                WindowItem item=new WindowItem { Handle=target.Handle, Title=target.Text };
+                form.windows.Items.Add(item); form.windows.SelectedItem=item;
+                form.RequestSize(target.Handle,320,200); Application.DoEvents();
+                Native.Rect rect; Native.GetWindowRect(target.Handle,out rect);
+                if(rect.Right-rect.Left!=320 || rect.Bottom-rect.Top!=200) throw new Exception("Resize failed");
+                Rectangle area=Screen.FromHandle(target.Handle).WorkingArea;
+                target.Location=new Point(area.Right-100,area.Bottom-100); Application.DoEvents();
+                Rectangle expected=CalculateRestoreBounds(Screen.FromHandle(target.Handle).WorkingArea);
+                form.RestoreSize(); Application.DoEvents(); Native.GetWindowRect(target.Handle,out rect);
+                if(rect.Right-rect.Left!=expected.Width || rect.Bottom-rect.Top!=expected.Height || rect.Left!=expected.Left || rect.Top!=expected.Top)
+                    throw new Exception("Top right restore failed");
+                if(CalculateRestoreBounds(new Rectangle(-1920,-100,1920,1040))!=new Rectangle(-1080,-100,1080,675))
+                    throw new Exception("Negative monitor coordinates failed");
+                if(CalculateRestoreBounds(new Rectangle(0,0,800,600))!=new Rectangle(0,0,800,600))
+                    throw new Exception("Small work area failed");
+                expected=CalculateBottomRightBounds(Screen.FromHandle(target.Handle).WorkingArea,320,200);
+                if(CalculateBottomRightBounds(new Rectangle(-1920,-100,1920,1040),320,200)!=new Rectangle(-320,740,320,200))
+                    throw new Exception("Negative bottom right coordinates failed");
+                if(CalculateBottomRightBounds(new Rectangle(0,0,800,600),1080,675)!=new Rectangle(0,0,800,600))
+                    throw new Exception("Bottom right small work area failed");
+                form.ShowSettings(new DisguiseSettings { KeepSize = true, ShowPreview = true, ShowTyping = true,
+                    TypingWidth = 480, TypingOffset = 25, TypingSpeed = 120 });
+                ClickButton(form,"保存默认配置");
+                form.typingSpeed.Value = 150;
+                ClickButton(form,"保存默认配置");
+                using (MainForm restarted = new MainForm(testSettings)) {
+                    if (!restarted.keep.Checked || !restarted.previewEnabled.Checked || !restarted.typingEnabled.Checked ||
+                        restarted.typingSpeed.Value != 150 || restarted.typingWidth.Value != 480 || restarted.typingOffset.Value != 25 ||
+                        restarted.timer.Enabled || restarted.preview != null || restarted.typingOverlay != null)
+                        throw new Exception("Saved settings did not load passively");
                 }
+                ClickButton(form,"一键应用");
+                Application.DoEvents(); Native.GetWindowRect(target.Handle,out rect);
+                if(rect.Right-rect.Left!=320 || rect.Bottom-rect.Top!=200 || rect.Left!=expected.Left || rect.Top!=expected.Top)
+                    throw new Exception("Apply all bottom right resize failed");
+                uint combinedColor, combinedFlags; byte combinedAlpha;
+                if(!Native.GetLayeredWindowAttributes(target.Handle,out combinedColor,out combinedAlpha,out combinedFlags) || combinedAlpha!=51)
+                    throw new Exception("Apply all opacity failed");
+                form.VerifySize();
+                if(!form.status.Text.Contains("20%") || !form.status.Text.Contains("右下角")) throw new Exception("Apply all status failed");
+                TypingOverlay overlay=form.typingOverlay;
+                if(overlay==null || overlay.Owner!=null || overlay.ShowInTaskbar ||
+                    form.typingTarget!=target.Handle || !form.typingTimer.Enabled || !form.timer.Enabled ||
+                    form.preview==null || form.preview.Source!=target.Handle)
+                    throw new Exception("Independent typing overlay setup failed");
+                if(overlay.Displayed) {
+                    form.typingOffset.Value=25;
+                    form.typingWidth.Value=480;
+                    Rectangle overlayBounds=TypingOverlay.CalculateBounds(area,480,TypingOverlay.DefaultHeight,25,18);
+                    if(overlay.Bounds!=overlayBounds)
+                        throw new Exception("Overlay layout expected " + overlayBounds + " but got " + overlay.Bounds);
+                    if(Native.GetForegroundWindow()==overlay.Handle)
+                        throw new Exception("Locked typing overlay took foreground focus");
+                    int style=Native.GetStyle(overlay.Handle,-20);
+                    if((style & 0x08080028)!=0x08080028)
+                        throw new Exception("Overlay must be topmost, layered, click-through and non-activating");
+                    IntPtr overlayHandle=overlay.Handle;
+                    form.typingEditing.Checked=true;
+                    if(overlay.Handle!=overlayHandle || (Native.GetStyle(overlayHandle,-20)&0x08080020)!=0x00080000)
+                        throw new Exception("Overlay must become interactive without recreating its window");
+                    form.typingEditing.Checked=false;
+                    if(overlay.Handle!=overlayHandle || (Native.GetStyle(overlayHandle,-20)&0x08080020)!=0x08080020)
+                        throw new Exception("Overlay must restore click-through without recreating its window");
+                }
+                VerifyGlobalRestore(form,item,originalBounds);
+                if((Native.GetStyle(target.Handle,-20)&0x80000)!=0 || form.keep.Checked)
+                    throw new Exception("Restore all opacity or timer failed");
+                if(form.typingEnabled.Checked || form.typingOverlay!=null || form.typingTimer.Enabled || !overlay.IsDisposed)
+                    throw new Exception("Restore all typing overlay cleanup failed");
+                if (form.typingSpeed.Value != TypingDraft.DefaultSpeed || DisguiseSettings.Load(testSettings).TypingSpeed != 150)
+                    throw new Exception("Global restore changed saved defaults or kept the current speed");
+                form.opacity.Value=60; form.ApplyOpacity();
+                uint color, flags; byte alpha;
+                if(!Native.GetLayeredWindowAttributes(target.Handle,out color,out alpha,out flags) || alpha!=153)
+                    throw new Exception("Opacity failed");
+                form.RestoreOpacity();
+                if((Native.GetStyle(target.Handle,-20)&0x80000)!=0) throw new Exception("Opacity restore failed");
+                form.OpenPreview(); Application.DoEvents();
+                form.preview.Close();
+                form.opacity.Value=70; form.ApplyOpacity();
+                form.Close();
+                if((Native.GetStyle(target.Handle,-20)&0x80000)!=0) throw new Exception("Exit cleanup failed");
             }
+        }
     }
 }
 
